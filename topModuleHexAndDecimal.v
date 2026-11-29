@@ -1,0 +1,230 @@
+`timescale 1ns / 1ps
+module top #(
+    parameter DEBOUNCE_BITS = 20          // 2^20 cycles @ 100 MHz = ~10.5 ms
+)(
+    input  wire        clk,                // 100 MHz
+    input  wire [15:0] sw,
+    input  wire        btnC,               // next / confirm
+    input  wire        btnD,               // decimal
+    input  wire        btnU,               // reset
+    input  wire        btnR,               // right
+    input  wire        btnL,               // left
+    output reg  [15:0] led,
+    output reg  [6:0]  seg,                // active low, seg[0]=a ... seg[6]=g
+    output reg  [3:0]  an        // active low, an[3] = leftmost digit
+);
+    // one-clock pulse per button press
+    wire next;   
+    wire base;
+    wire scrollRight;   
+    wire scrollLeft;
+    
+    /*
+    The reset button does not need a debouncer.
+    As it does not matter if we reset it more then once from bouncing
+    */
+    debounce #(.N(DEBOUNCE_BITS)) c_db (.clk(clk), .btn_in(btnC), .pulse(next));
+    debounce #(.N(DEBOUNCE_BITS)) d_db (.clk(clk), .btn_in(btnD), .pulse(base));
+    debounce #(.N(DEBOUNCE_BITS)) r_db (.clk(clk), .btn_in(btnR), .pulse(scrollRight));
+    debounce #(.N(DEBOUNCE_BITS)) l_db (.clk(clk), .btn_in(btnL), .pulse(scrollLeft));
+
+    reg [15:0] switches = 16'd0;
+    reg        rst = 1'b0;
+    reg        dec = 1'b0;
+
+    always @(posedge clk) begin
+        switches  <= sw;
+        rst <= btnU;
+        dec <= btnD;
+    end
+
+    // Operand registers + Vedic multiplier
+    reg  [15:0] opA  = 16'd0;
+    reg  [15:0] opB  = 16'd0;
+    reg  [31:0] prod = 32'd0;
+    wire [31:0] vedic_out;
+    wire [19:0] sw_bcd;
+    wire [39:0] vedic_bcd;
+
+    sixteenMult u_mult (.A(opA), .B(opB), .S(vedic_out));
+    
+    //converts the binary of the switches and the vedic respectively to binary coded decimal.
+    binToBcd #(.n(16)) sw_bin_bcd(sw, sw_bcd); //16 switches = 16 bits -> n = 16
+    binToBcd #(.n(32)) vedic_bin_bcd(vedic_out, vedic_bcd); //32 bit output -> n=32
+
+    // -------------------------------------------------------------------------
+    // Control FSM
+    // -------------------------------------------------------------------------
+    localparam S_A    = 2'd0,   // entering operand A
+               S_B    = 2'd1,   // entering operand B
+               S_CALC = 2'd2,   // let the combinational multiplier settle
+               S_SHOW = 2'd3;   // scroll the product
+
+    reg [1:0] state    = S_A;
+    //stores whether we should display in hex numbers or in decimal numbers. 0 for hex, 1 for decimal.
+    reg hexOrDecimal   = 1'b0;
+    
+    //   pos = index of the leftmost displayed character, 0..12 for hex. 0-15 for decimal
+    reg [3:0]  pos = 4'd4;
+
+    always @(posedge clk) begin
+        if (rst) begin //reset
+            state <= S_A;
+            opA   <= 16'd0;
+            opB   <= 16'd0;
+            prod  <= 32'd0;
+        end else begin
+            case (state)
+                S_A: if (next) begin
+                         opA   <= switches;
+                         state <= S_B;
+                     end
+                        
+                        
+                S_B: if (next) begin
+                         opB      <= switches;
+                         state    <= S_CALC;
+                     end 
+                S_CALC: begin
+                            prod  <= vedic_out;
+                            state <= S_SHOW;
+                     end
+                S_SHOW: if (next) state <= S_A;
+            endcase
+        end
+        if(base) begin
+        hexOrDecimal <= ~hexOrDecimal;
+        end
+        else begin end
+    end
+
+    // -------------------------------------------------------------------------
+    // Scroll position: window of 4 over a 16-character buffer
+    //   buffer[0..3]   = blank
+    //   buffer[4..11]  = product hex digits, MSB first
+    //   buffer[12..15] = blank
+    // -------------------------------------------------------------------------
+    always @(posedge clk) begin
+        if(hexOrDecimal == 1'b0) begin
+            if(scrollRight) begin
+                pos <= (pos >= 4'd12) ? 0 : pos + 1;
+             end
+            else if(scrollLeft) begin
+                pos <= (pos == 4'd0) ? 4'd12 : pos - 1;
+            end
+            else begin end
+        end    
+        else begin 
+            if(scrollLeft) begin
+                pos <= (pos >= 4'd15) ? 0 : pos + 1;
+             end
+            else if(scrollRight) begin
+                pos <= (pos == 4'd0) ? 4'd15 : pos - 1;
+            end
+        end
+    end
+
+
+    // Character at buffer index: {blank, hex nibble}
+    function [4:0] buf_at;
+        input [4:0]  index; //5 bits to store flag + 0-15
+        input [31:0] p; //p = product of the multiplication
+        reg   [2:0]  j; //j is a 3-bit number from 0 to 7: identifies which hex digit you want
+        reg   [31:0] shifted;
+        
+        begin
+            if (index < 5'd4 || index > 5'd11)
+                buf_at = 5'b1_0000;// blank on the display
+            else begin
+                j = index - 5'd4; // 0 = most significant digit here. As we scroll by showing the larger hex number first
+                shifted = p >> {(3'd7-j), 2'b00}; //shifts the product by (7-j) * 4 bits
+                buf_at  = {1'b0, shifted[3:0]}; //return the hex number found at the given index. 
+            end
+        end
+    endfunction
+    
+    function [4:0] decimalAt;
+        input [4:0] index;
+        input [39:0] bcd;
+    
+        reg [3:0] j;
+        reg [39:0] shifted;
+    
+        begin
+            if (index < 5'd4 || index > 5'd14)
+                    decimalAt = 5'b1_0000;// blank on the display
+            else begin
+                j = index;
+                //shifted = bcd >> {(4'd9 - j), 2'b00};
+                shifted = bcd >> 4*(j-5'd4);                
+                decimalAt = {1'b0,shifted[3:0]};
+            end
+        end
+    endfunction
+    // -------------------------------------------------------------------------
+    // Seven-segment multiplexor
+    // -------------------------------------------------------------------------
+    
+    //two MSB's cycle 'digit' every 2^17 clocks (~1.3 ms), updating to displayed digit from 1-4 on the 7 segment multiplexors
+    reg  [18:0] refresh = 0;
+    always @(posedge clk) refresh <= refresh + 1'b1;
+    wire [1:0]  digit = refresh[18:17];  
+
+    
+    wire [15:0] sw_shifted = switches >> {digit, 2'b00}; // input switches are shifted by 0, 4, 8 or 12 bits depending on current digit
+    reg  [4:0]  code; // {blank flag, hex nibble} blank being a flag for empty spaces
+
+    always @(*) begin
+    case (hexOrDecimal)
+        1'b0: case (state)
+            S_A, S_B: code = {1'b0, sw_shifted[3:0]};  // live switch value
+            S_SHOW:   code = buf_at({1'b0, pos} + (5'd3 - digit), prod);
+            default:  code = 5'b10000;
+        endcase
+        1'b1: case (state)
+            S_A, S_B: code = decimalAt(pos+digit, {20'b0,sw_bcd});
+            //grab the number at the index specified.
+            S_SHOW:   code = decimalAt(pos+digit, vedic_bcd);
+            default:  code = 5'b10000;
+         endcase
+         default: code = 5'b10000; //failsafe
+        endcase
+    end
+
+    always @(*) begin
+        an = ~(4'b0001 << digit);
+        if (code[4])
+            seg = 7'b1111111;                         // blank
+        else case (code[3:0])
+            4'h0: seg = 7'b1000000;
+            4'h1: seg = 7'b1111001;
+            4'h2: seg = 7'b0100100;
+            4'h3: seg = 7'b0110000;
+            4'h4: seg = 7'b0011001;
+            4'h5: seg = 7'b0010010;
+            4'h6: seg = 7'b0000010;
+            4'h7: seg = 7'b1111000;
+            4'h8: seg = 7'b0000000;
+            4'h9: seg = 7'b0010000;
+            4'hA: seg = 7'b0001000;
+            4'hB: seg = 7'b0000011;
+            4'hC: seg = 7'b1000110;
+            4'hD: seg = 7'b0100001;
+            4'hE: seg = 7'b0000110;
+            4'hF: seg = 7'b0001110;
+        endcase
+    end
+
+// -------------------------------------------------------------------------
+// leds
+// -------------------------------------------------------------------------
+    always @(*) begin
+        led    = 16'd0;
+        led[0] = (state == S_A);
+        led[1] = (state == S_B);
+        led[2] = (state == S_SHOW);
+        led[3] = (1'b0 == hexOrDecimal);
+        led[4] = (1'b1 == hexOrDecimal);
+    end
+
+endmodule
